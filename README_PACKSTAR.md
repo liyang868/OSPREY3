@@ -94,6 +94,71 @@ Java callers can call `setGmecEnabled(true)` before `makeResult()` to retain the
 proposal GMEC in `PackStarResult.gmec`; the result survives closing the
 partition function.
 
+## BEAK* sequence search
+
+Add `-Dpackstar.design.search=beak` to the design command above. The default
+command continues to run PACK*. BEAK* uses Java 17 for search and scheduling.
+CPU scoring needs no additional build step. To enable the FP64 CUDA path, build
+the BEAK* kernel **before** packaging the resources, using the following command on an A5000.
+
+```bash
+OSPREY_CUDA_ARCHS=86 ./gradlew compileCuda_beak classes writePackStarClasspath
+```
+
+Set the architecture for your device. With the module on the classpath, BEAK*
+uses one persistent context per visible CUDA device. Limit visibility with
+`CUDA_VISIBLE_DEVICES`. Use `-Dpackstar.dp.gpu=false` for CPU scoring or
+`-Dpackstar.dp.gpu=true` to require GPU support. Tiny states can still be
+summed on the CPU. Matrix construction has its own `packstar.design.numGpus`
+setting.
+
+BEAK* maximizes ln Z(complex) − ln Z(protein) − ln Z(ligand) for the full
+pairwise minimizing energy matrices. It reports the best observed Em score.
+This score has no PAC interval or guarantee of global optimality. All three
+states must support the same identities at corresponding positions, including
+the wild type, and evaluated scores must be finite.
+
+Initialization covers WT and every allowed single and double substitution.
+The F2 model uses their anchored contrasts. Each subsequent query maximizes
+expected improvement on an edgeAll menu of up to 60 unseen sequences. Up to
+48 are one edit from the five leading observations. The remaining slots use
+high-activity proposals and uniform backfill. The K3 posterior updates its
+Cholesky factor after each paid observation. Only mutable positions enter its
+normalization. For unequal alphabets the normalizer is the expected number
+of triples of nonreference sites under uniform independent draws.
+
+| JVM option | Default | Meaning |
+| --- | --- | --- |
+| `packstar.beak.planOnly` | false | Report initialization work after constructing the matrices, without scoring. Estimates use one worker. |
+| `packstar.beak.queries` | 2048 | Total EI queries after initialization. Use 0 for initialization alone. |
+| `packstar.beak.seed` | 7 | Nonnegative seed for round-specific PCG64 streams. |
+| `packstar.beak.seconds` | 600 | Per-invocation scoring and search budget in seconds, including initialization. In-flight batches drain at the deadline. |
+| `packstar.beak.termsPerSecond` | GPU 1e9, CPU 1e6 | Estimated Cartesian terms per second per worker for admission. Calibrate on your hardware. |
+| `packstar.beak.blockTerms` | GPU 1e9, CPU 1e6 | Maximum terms per reduction tile. |
+
+A plan writes `<designId>_beak_plan.json`. The search writes
+`<designId>_beak.json` with the stop reason, completed query count, worker
+counters and, once initialization is complete, the best sequence and three
+log partition functions. Check `device_groups` and kernel launches to confirm
+actual GPU execution. An `estimated_timeout` means the remaining estimated
+work exceeds the budget. Slicing bounds storage and restart cost, while the
+Cartesian product can still be prohibitive. Each device uses at most 1 GiB
+of explicit workspace, including up to 2^24 packed factor entries. Each
+state permits at most 62 active positions after folding singleton domains.
+
+The single-writer `<designId>_beak.blocks` journal records completed tiles.
+Restart with the same output directory, design ID, matrices, reference, seed,
+backend and tile limit. The runner reconstructs the matrices and checks a
+SHA-256 fingerprint before replaying the selected sequence history. Partial
+log Z values are combined in tile order. A state can be shared only when its
+entire sequence projection agrees. The time and query budgets may be raised.
+Use a different design ID for a separate search.
+
+For synthetic regression tests run
+`./gradlew -Dpackstar.dp.gpu=false test --tests 'edu.duke.cs.osprey.packstar.beak.*'`.
+After building the kernel, the additional device checks run with
+`./gradlew -Dpackstar.test.beakGpu=true test --tests 'edu.duke.cs.osprey.packstar.beak.TestBeakGpu'`.
+
 ## Defaults and statistical assumptions
 
 | Setting | Default |

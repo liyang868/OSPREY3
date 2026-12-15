@@ -30,6 +30,10 @@ fun Project.makeCudaTasks() {
 		nvcc(this, "dp")
 	}
 
+	val compileCuda_beak by tasks.creating(Exec::class) {
+		nvcc(this, "beak")
+	}
+
 	val compileCuda_sampling by tasks.creating(Exec::class) {
 		nvcc(this, "sampling")
 	}
@@ -43,6 +47,7 @@ fun Project.makeCudaTasks() {
 			compileCuda_residueForcefield,
 			compileCuda_residueCcd,
 			compileCuda_dp,
+			compileCuda_beak,
 			compileCuda_sampling
 		)
 	}
@@ -85,6 +90,10 @@ fun Project.nvcc(exec: Exec, kernelName: String, maxRegisters: Int? = null, prof
 		if (archs.contains("90")) {
 			args.add("-gencode=arch=compute_90,code=compute_90")
 		}
+	}
+
+	if (kernelName == "beak") {
+		args.addAll(listOf("-std=c++17", "-O3", "--fmad=false"))
 	}
 
 	if (maxRegisters != null) {

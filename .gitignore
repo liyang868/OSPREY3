@@ -69,3 +69,6 @@ __pycache__/
 !/README_PACKSTAR.md
 /doc/
 /docs/
+
+# Locally built BEAK* kernel
+/src/main/resources/gpuKernels/cuda/beak.bin
