@@ -14,19 +14,21 @@ import static edu.duke.cs.osprey.packstar.beak.BeakModel.Key;
 /** BEAK* search over three pairwise Em matrices. The ordinary PACK*
  * estimator and its confidence intervals are independent of this route. */
 public final class BeakSearch {
+    private final BeakPrecision precision;
     private final Path output, checkpoint;
     private final int seed, queries;
     private final double seconds;
     private final boolean planOnly;
 
     public BeakSearch(Path directory, String designId) {
+        precision = BeakPrecision.configured();
         seed = Integer.parseInt(option("seed", "7"));
         queries = Integer.parseInt(option("queries", "2048"));
         seconds = Double.parseDouble(option("seconds", "600"));
         planOnly = Boolean.parseBoolean(option("planOnly", "false"));
         if (seed < 0 || queries < 0 || !Double.isFinite(seconds) || seconds <= 0)
             throw new IllegalArgumentException("Invalid BEAK* budget or seed");
-        String prefix = designId + "_beak";
+        String prefix = designId + "_beak_v1_" + precision.name().toLowerCase(Locale.ROOT);
         output = directory.resolve(prefix + (planOnly ? "_plan.json" : ".json"));
         checkpoint = directory.resolve(prefix + ".blocks");
     }
@@ -43,8 +45,9 @@ public final class BeakSearch {
 
     private List<Gpu> devices() {
         if (planOnly || !Boolean.parseBoolean(System.getProperty("packstar.dp.gpu", "true"))) return List.of();
-        if (BeakSearch.class.getResource("/gpuKernels/cuda/beak.bin") == null) {
-            if (System.getProperty("packstar.dp.gpu") != null)
+        if (BeakSearch.class.getResource("/gpuKernels/cuda/" + precision.module + ".bin") == null) {
+            if (System.getProperty("packstar.dp.gpu") != null ||
+                    (precision == BeakPrecision.FP32 && BeakSearch.class.getResource("/gpuKernels/cuda/beak.bin") != null))
                 throw new IllegalStateException("Run compileCuda_beak before requesting BEAK* GPU scoring");
             System.out.println("BEAK* using CPU. Build compileCuda_beak to enable CUDA.");
             return List.of();
@@ -56,6 +59,10 @@ public final class BeakSearch {
     }
 
     void run(BeakModel model) throws IOException {
+        var inputDomains = model.domainReport();
+        String infeasible = option("infeasible", "fail");
+        if (infeasible.equals("exclude_zero_support")) model.excludeZeroSupportLabels();
+        else if (!infeasible.equals("fail")) throw new IllegalArgumentException("Unknown infeasible policy: " + infeasible);
         var devices = devices();
         boolean gpu = !devices.isEmpty();
         boolean gpuPlan = gpu || planOnly && Boolean.parseBoolean(System.getProperty("packstar.dp.gpu", "true"));
@@ -64,9 +71,9 @@ public final class BeakSearch {
         if (limit <= 0 || !Double.isFinite(rate) || rate <= 0)
             throw new IllegalArgumentException("Invalid BEAK* block size or throughput");
         Files.createDirectories(output.toAbsolutePath().getParent());
-        byte[] signature = model.contract(seed, limit, gpuPlan);
-        try (var journal = planOnly ? null : new BeakJournal(checkpoint, signature);
-             var scorer = new BeakScorer(model, journal, devices, limit, seconds, rate)) {
+        byte[] signature = model.contract(seed, limit, gpuPlan, precision);
+        try (var journal = planOnly ? null : new BeakJournal(checkpoint, signature, precision);
+             var scorer = new BeakScorer(model, journal, devices, limit, seconds, rate, precision)) {
             var result = new LinkedHashMap<String,Object>();
             long entries = 0;
             for (var state : model.states) {
@@ -79,6 +86,19 @@ public final class BeakSearch {
             if (gpu && entries > (16L << 20))
                 throw new IllegalArgumentException("BEAK* GPU factor limit exceeded. Use CPU scoring.");
             result.put("route", "beak");
+            result.put("policy", BeakPolicy.VERSION);
+            result.put("policy_precision", "FP32");
+            result.put("acquisition", "one_step_ei");
+            result.put("infeasible_policy", infeasible);
+            result.put("input_domains", inputDomains);
+            result.put("search_domains", model.domainReport());
+            result.put("excluded_zero_support_labels", model.excludedLabels);
+            result.put("requested_search_queries", queries);
+            result.put("reference", "wt");
+            result.put("precision", precision.name());
+            var reference = new LinkedHashMap<String,String>();
+            for (int p = 0; p < model.names.length; p++) reference.put(model.names[p], model.alphabet[p][0]);
+            result.put("reference_sequence", reference);
             result.put("seed", seed);
             result.put("contract", HexFormat.of().formatHex(signature));
             result.put("block_terms", limit);
@@ -92,9 +112,9 @@ public final class BeakSearch {
             if (stop == null) {
                 for (var key : initial) best.record(policy, key, scorer.values(key), true);
                 while (paid < queries) {
-                    var menu = policy.menu();
+                    var menu = policy.menu(model);
                     if (menu.isEmpty()) { stop = "exhausted"; break; }
-                    var next = policy.choose(menu);
+                    var next = policy.choice();
                     stop = scorer.score(List.of(next), false);
                     if (stop != null) break;
                     best.record(policy, next, scorer.values(next), false);
@@ -106,7 +126,6 @@ public final class BeakSearch {
             }
             result.put("stop", stop);
             result.put("search_queries", paid);
-            result.put("posterior_rechecks", policy.rechecks());
             if (journal != null) {
                 result.put("restored_blocks", journal.restored);
                 result.put("new_blocks", journal.written);
@@ -117,13 +136,13 @@ public final class BeakSearch {
         }
     }
 
-    private static final class Best {
+    private final class Best {
         Key key;
         double[] z;
         double value = Double.NEGATIVE_INFINITY;
 
         void record(BeakPolicy policy, Key key, double[] z, boolean warm) {
-            double score = z[0] - z[1] - z[2];
+            double score = precision.minus(precision.minus(z[0], z[1]), z[2]);
             if (!Double.isFinite(score)) throw new IllegalArgumentException(
                 "BEAK* requires finite three-state scores, found " + Arrays.toString(z)
                 + " at " + Arrays.toString(key.values));

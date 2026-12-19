@@ -12,6 +12,7 @@ import static edu.duke.cs.osprey.packstar.beak.BeakPlan.*;
 final class BeakRuntime implements AutoCloseable {
     static final double NEG = Double.NEGATIVE_INFINITY;
     final BeakModel model;
+    final BeakPrecision precision;
     final Gpu device;
     final BeakPlan plans = new BeakPlan();
     BeakCuda cuda;
@@ -22,6 +23,11 @@ final class BeakRuntime implements AutoCloseable {
     final Map<Local,Integer> hot=new HashMap<>(),current=new HashMap<>();
 
     BeakRuntime(BeakModel model, Gpu device) {
+        this(model, device, BeakPrecision.configured());
+    }
+
+    BeakRuntime(BeakModel model, Gpu device, BeakPrecision precision) {
+        this.precision = precision;
         this.model = model;
         this.device = device;
     }
@@ -67,32 +73,35 @@ final class BeakRuntime implements AutoCloseable {
             double e=0;
             for(int i=0;i<fixed.length;i++) {
                 int p=fixed[i],r=rows[p][0];
-                e+=st.matrix.getOneBody(p,r);
+                e=precision.plus(e,st.matrix.getOneBody(p,r));
                 for(int j=0;j<i;j++) {
-                    int q=fixed[j];e+=st.matrix.getPairwise(p,r,q,rows[q][0]);
+                    int q=fixed[j];e=precision.plus(e,st.matrix.getPairwise(p,r,q,rows[q][0]));
                 }
             }
-            constant=-st.matrix.getConstTerm()/RT-e/RT;
+            constant=precision.plus(precision.weight(st.matrix.getConstTerm()), precision.weight(e));
             folds+=fixed.length;
         }
         double unary(int p,int r) {
-            double e=st.matrix.getOneBody(p,r);
-            for(int q:fixed)e+=st.matrix.getPairwise(p,r,q,rows[q][0]);
+            double e=precision.cast(st.matrix.getOneBody(p,r));
+            for(int q:fixed)e=precision.plus(e,st.matrix.getPairwise(p,r,q,rows[q][0]));
             return e;
         }
         double tiny() {
             if(active.length==0)return constant;
-            double z=NEG,rt=RT;
+            double z=NEG;
             int p=active[0];
             for(int r:rows[p]) {
                 double u=unary(p,r);
-                if(active.length==1)z=add(z,-u/rt);
+                if(active.length==1)z=precision.logAdd(z,precision.weight(u));
                 else {
                     int q=active[1];
-                    for(int t:rows[q])z=add(z,-(u+unary(q,t)+st.matrix.getPairwise(p,r,q,t))/rt);
+                    for (int t : rows[q]) {
+                        double e = precision.plus(precision.plus(u, unary(q,t)), st.matrix.getPairwise(p,r,q,t));
+                        z = precision.logAdd(z, precision.weight(e));
+                    }
                 }
             }
-            return z+constant;
+            return precision.plus(z,constant);
         }
         // Reference backend also consumes bounded rectangles. Decode the
         // wide origin once per side and advance locally with a carry.
@@ -110,18 +119,18 @@ final class BeakRuntime implements AutoCloseable {
                     double e = 0;
                     for (int a = 0; a < active.length; a++) {
                         int p = active[a];
-                        e += unary(p,rc[p]);
+                        e = precision.plus(e,unary(p,rc[p]));
                         for (int b = 0; b < a; b++) {
                             int q = active[b];
-                            e += st.matrix.getPairwise(p,rc[p],q,rc[q]);
+                            e = precision.plus(e,st.matrix.getPairwise(p,rc[p],q,rc[q]));
                         }
                     }
-                    z = add(z,-e/RT);
+                    z = precision.logAdd(z,precision.weight(e));
                     advance(right,col);
                 }
                 advance(left,l);
             }
-            return constant + z;
+            return precision.plus(constant,z);
         }
         int[] digits(int[] axes, BigInteger start) {
             int[] digits = new int[axes.length];
@@ -181,7 +190,10 @@ final class BeakRuntime implements AutoCloseable {
             var qr=origin.divideAndRemainder(BigInteger.valueOf(d));
             origin=qr[0];w[off]=d;w[off+1]=qr[1].intValueExact();w[off+2]=wave.axis;
             for(int rc:task.rows[p]){
-                long bits=Double.doubleToRawLongBits(task.unary(p,rc));
+                double u = task.unary(p,rc);
+                long bits = precision == BeakPrecision.FP32
+                    ? Integer.toUnsignedLong(Float.floatToRawIntBits((float)u))
+                    : Double.doubleToRawLongBits(u);
                 w[wave.axis++]=cuda.ids[s][p]+rc;
                 w[wave.axis++]=(int)bits;w[wave.axis++]=(int)(bits>>>32);
             }
@@ -192,7 +204,7 @@ final class BeakRuntime implements AutoCloseable {
     void launch(List<Task> group) throws Exception {
         if(group.isEmpty())return;
         if(cuda==null) {
-            cuda=new BeakCuda(model,device);
+            cuda=new BeakCuda(model,device,precision);
             wave=new BeakWave(cuda);
         }
         var previous=cuda.attach();
@@ -217,7 +229,7 @@ final class BeakRuntime implements AutoCloseable {
             wave.launch(cuda.demand);cuda.demand.complete();
             double[] values=cuda.demand.read(group.size());
             for(int i=0;i<group.size();i++) {
-                Task t=group.get(i);t.value=values[i]+t.constant;
+                Task t=group.get(i);t.value=precision.plus(values[i],t.constant);
             }
             groups++;
         } finally {BeakCuda.restore(previous);}
@@ -253,7 +265,7 @@ final class BeakRuntime implements AutoCloseable {
     }
     Map<String,Object> report() {
         var out=new LinkedHashMap<String,Object>();
-        out.put("backend",device == null ? "CPU" : "CUDA FP64");
+        out.put("backend",(device == null ? "CPU " : "CUDA ") + precision.name());
         out.put("cartesian_terms",executed);out.put("plan_hits",plans.hits);out.put("plan_builds",plans.builds);
         out.put("heap_builds",plans.heapBuilds);out.put("planning_ns",plans.planNs);
         out.put("folded_positions",folds);out.put("tiny_states",small);out.put("fold_ns",foldNs);

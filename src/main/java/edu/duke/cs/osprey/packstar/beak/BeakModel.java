@@ -14,6 +14,7 @@ final class BeakModel {
     final String[] names;
     final String[][] alphabet;
     final State[] states;
+    final List<Map<String,Object>> excludedLabels = new ArrayList<>();
     private static final List<String> ORDER = List.of(
         "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIE", "HIS", "ILE",
         "LEU", "LYS", "MET", "PHE", "SER", "THR", "TRP", "TYR", "VAL", "PRO");
@@ -73,6 +74,58 @@ final class BeakModel {
         @Override public boolean equals(Object other) { return other instanceof Key k && Arrays.equals(values, k.values); }
     }
 
+    /** Exact zero-support proof: every RC of an identity has +infinite unary
+     * energy in at least one state. Keep all RCs of every retained identity,
+     * including its individually impossible RCs. Never use energy thresholds. */
+    void excludeZeroSupportLabels() {
+        for (int i = 0; i < names.length; i++) {
+            List<Integer> keep = new ArrayList<>();
+            for (int a = 0; a < alphabet[i].length; a++) {
+                List<Map<String,Object>> proof = new ArrayList<>();
+                for (int s = 0; s < states.length; s++) {
+                    var state = states[s];
+                    for (int p = 0; p < state.global.length; p++) if (state.global[p] == i) {
+                        boolean impossible = true;
+                        for (int rc : state.domains[p][a]) {
+                            double energy = state.matrix.getOneBody(p,rc);
+                            if (Double.isNaN(energy) || energy == Double.NEGATIVE_INFINITY)
+                                throw new IllegalArgumentException("Invalid unary energy at " + names[i]);
+                            if (energy != Double.POSITIVE_INFINITY) impossible = false;
+                        }
+                        if (impossible) proof.add(Map.of("state",s,"rc_ids",state.domains[p][a].clone()));
+                    }
+                }
+                if (proof.isEmpty()) keep.add(a);
+                else {
+                    if (a == 0) throw new IllegalArgumentException("Wild type has zero support at " + names[i]);
+                    excludedLabels.add(Map.of("position",names[i],"amino_acid",alphabet[i][a],
+                        "reason","all RC unary energies are positive infinity in a required state", "proof",proof));
+                }
+            }
+            String[] old = alphabet[i];
+            alphabet[i] = keep.stream().map(a -> old[a]).toArray(String[]::new);
+            for (var state : states) for (int p = 0; p < state.global.length; p++) if (state.global[p] == i) {
+                int[][] previous = state.domains[p];
+                state.domains[p] = keep.stream().map(a -> previous[a]).toArray(int[][]::new);
+            }
+        }
+    }
+
+    List<Map<String,Object>> domainReport() {
+        List<Map<String,Object>> report = new ArrayList<>();
+        for (int s = 0; s < states.length; s++) {
+            var state = states[s];
+            for (int p = 0; p < state.global.length; p++) {
+                int i = state.global[p];
+                var counts = new LinkedHashMap<String,Integer>();
+                for (int a = 0; a < alphabet[i].length; a++) counts.put(alphabet[i][a],state.domains[p][a].length);
+                report.add(Map.of("state",s,"position",names[i],"rc_counts",counts,
+                    "matrix_rc_count",state.matrix.getNumConfAtPos(p)));
+            }
+        }
+        return report;
+    }
+
     static final class State {
         final EnergyMatrix matrix;
         final int[] global;
@@ -125,12 +178,17 @@ final class BeakModel {
 
     // Exclude the query and time budgets so a stopped run can be extended.
     byte[] contract(int seed, long blockTerms, boolean gpu) throws IOException {
+        return contract(seed, blockTerms, gpu, BeakPrecision.configured());
+    }
+
+    byte[] contract(int seed, long blockTerms, boolean gpu, BeakPrecision precision) throws IOException {
         MessageDigest sha;
         try { sha = MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException e) { throw new AssertionError(e); }
         try (var out = new DataOutputStream(new BufferedOutputStream(
                 new DigestOutputStream(OutputStream.nullOutputStream(), sha)))) {
-            out.writeUTF("beak-edgeAll-K3-EI-v1");
+            out.writeUTF(BeakPolicy.VERSION);
+            out.writeUTF(precision.name());
             out.writeDouble(RT);
             out.writeInt(seed);
             out.writeLong(blockTerms);

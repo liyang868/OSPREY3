@@ -72,3 +72,4 @@ __pycache__/
 
 # Locally built BEAK* kernel
 /src/main/resources/gpuKernels/cuda/beak.bin
+/src/main/resources/gpuKernels/cuda/beak32.bin

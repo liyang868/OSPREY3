@@ -8,7 +8,7 @@ import edu.duke.cs.osprey.gpu.cuda.Gpu;
 import java.util.*;
 import static jcuda.driver.JCudaDriver.*;
 
-/** Persistent FP64 factor tables and bounded per-device buffers. */
+/** Persistent factor tables and bounded per-device buffers. */
 final class BeakCuda implements AutoCloseable {
     static final int D=32, CTA=256, TILE=4096, MAX_STATES=96;
     static final int HOT=1<<21, TEMP=1<<24;
@@ -16,6 +16,7 @@ final class BeakCuda implements AutoCloseable {
     static final String[] NAMES={"beak_energy","beak_warp","beak_block","beak_root","beak_collapse"};
 
     final Context owned;
+    final BeakPrecision precision;
     long probeNs,freeBytes,factorUploadNs;
     final CUmodule module;
     final CUfunction[] funcs=new CUfunction[NAMES.length];
@@ -42,9 +43,11 @@ final class BeakCuda implements AutoCloseable {
     static Pointer integer(int i) { return Pointer.to(new int[]{i}); }
     static void restore(CUcontext old) { cuCtxSetCurrent(old); }
 
-    BeakCuda(BeakModel model, Gpu device) throws Exception {
+    BeakCuda(BeakModel model, Gpu device, BeakPrecision precision) throws Exception {
+        this.precision = precision;
         long start=System.nanoTime();
-        invRT=Pointer.to(new double[]{1/BeakModel.RT});
+        invRT = precision == BeakPrecision.FP32 ? Pointer.to(new float[]{1f/(float)BeakModel.RT})
+                                                : Pointer.to(new double[]{1/BeakModel.RT});
         CUcontext old=new CUcontext();
         cuCtxGetCurrent(old);
         owned=new Context(device);
@@ -54,7 +57,7 @@ final class BeakCuda implements AutoCloseable {
             cuMemGetInfo(free,total);freeBytes=free[0];probeNs=System.nanoTime()-probe;
             if(freeBytes<(1L<<30)+Math.max(512L<<20,total[0]/10))
                 throw new IllegalStateException("insufficient CUDA memory including headroom: "+freeBytes);
-            module=owned.getKernel("beak");
+            module=owned.getKernel(precision.module);
             for(int i=0;i<funcs.length;i++) {
                 funcs[i]=new CUfunction(); cuModuleGetFunction(funcs[i],module,NAMES[i]);
             }
@@ -69,22 +72,29 @@ final class BeakCuda implements AutoCloseable {
                 count+=(long)stride[s]*stride[s];
             }
             if(count>16L*1024*1024)throw new IllegalArgumentException("unsupported factor footprint");
-            double[] packed=new double[(int)count];
+            float[] single = precision == BeakPrecision.FP32 ? new float[(int)count] : null;
+            double[] packed = precision == BeakPrecision.FP64 ? new double[(int)count] : null;
             for(int s=0;s<3;s++) {
                 var st=model.states[s];
                 for(int p=0;p<st.global.length;p++)for(int r=0;r<st.matrix.getNumConfAtPos(p);r++) {
                     int a=ids[s][p]+r,row=base[s]+a*stride[s];
-                    packed[row+a]=st.matrix.getOneBody(p,r);
+                    if (single != null) single[row+a]=st.matrix.getOneBody(p,r).floatValue();
+                    else packed[row+a]=st.matrix.getOneBody(p,r);
                     for(int q=0;q<p;q++)for(int t=0;t<st.matrix.getNumConfAtPos(q);t++) {
                         int b=ids[s][q]+t;
-                        packed[row+b]=packed[base[s]+b*stride[s]+a]=st.matrix.getPairwise(p,r,q,t);
+                        int other = base[s]+b*stride[s]+a;
+                        if (single != null) single[row+b] = single[other] = st.matrix.getPairwise(p,r,q,t).floatValue();
+                        else packed[row+b] = packed[other] = st.matrix.getPairwise(p,r,q,t);
                     }
                 }
             }
             long transfer=System.nanoTime();
-            factor=allocate(8*count); cuMemcpyHtoD(factor,Pointer.to(packed),8*count); uploadBytes+=8*count;
+            long size = count * precision.bytes;
+            factor = allocate(size);
+            cuMemcpyHtoD(factor, single != null ? Pointer.to(single) : Pointer.to(packed), size);
+            uploadBytes += size;
             factorUploadNs=System.nanoTime()-transfer;
-            energy=allocate(32L*(HOT+TEMP)); messages=allocate(8L*TEMP);
+            energy=allocate(32L*(HOT+TEMP)); messages=allocate((long)precision.bytes*TEMP);
             demand=new Queue();
         } catch(Exception | Error error) {
             owned.cleanup();
@@ -95,7 +105,7 @@ final class BeakCuda implements AutoCloseable {
 
     final class Queue {
         final CUstream stream=new CUstream();
-        final CUdeviceptr meta=allocate(4L*META),result=allocate(8L*OUTPUT);
+        final CUdeviceptr meta=allocate(4L*META),result=allocate((long)precision.bytes*OUTPUT);
         final CUevent[] stamps=new CUevent[NAMES.length+1];
         final int[] stages=new int[NAMES.length];
         final long[] launches=new long[NAMES.length],blocks=new long[NAMES.length],tasks=new long[NAMES.length];
@@ -156,8 +166,13 @@ final class BeakCuda implements AutoCloseable {
         double[] read(int n) {
             if(pending || n>OUTPUT)throw new IllegalStateException("results not ready");
             long start=System.nanoTime(); double[] out=new double[n];
-            cuMemcpyDtoH(Pointer.to(out),result,8L*n);
-            downloadBytes+=8L*n; readNs+=System.nanoTime()-start;
+            long size = (long)precision.bytes*n;
+            if (precision == BeakPrecision.FP32) {
+                float[] values = new float[n];
+                cuMemcpyDtoH(Pointer.to(values),result,size);
+                for (int i=0; i<n; i++) out[i]=values[i];
+            } else cuMemcpyDtoH(Pointer.to(out),result,size);
+            downloadBytes+=size; readNs+=System.nanoTime()-start;
             return out;
         }
         Map<String,Object> report() {
@@ -176,6 +191,8 @@ final class BeakCuda implements AutoCloseable {
     }
     Map<String,Object> report() {
         var m=new LinkedHashMap<String,Object>();
+        m.put("kernel_module", precision.module);
+        m.put("scalar_bytes", precision.bytes);
         m.put("init_ns",initNs); m.put("bytes",bytes);
         m.put("probe_ns",probeNs);m.put("free_bytes",freeBytes);m.put("factor_upload_ns",factorUploadNs);
         m.put("upload_bytes",uploadBytes); m.put("download_bytes",downloadBytes);

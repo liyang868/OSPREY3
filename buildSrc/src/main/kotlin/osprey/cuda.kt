@@ -30,8 +30,19 @@ fun Project.makeCudaTasks() {
 		nvcc(this, "dp")
 	}
 
+	val compileCuda_beak32 by tasks.creating(Exec::class) {
+		nvcc(this, "beak32")
+	}
+
 	val compileCuda_beak by tasks.creating(Exec::class) {
+		dependsOn(compileCuda_beak32)
 		nvcc(this, "beak")
+	}
+
+	// If requested together, package the newly compiled modules. CPU-only
+	// builds have no dependency on the CUDA toolkit.
+	tasks.named("processResources") {
+		mustRunAfter(compileCuda_beak32, compileCuda_beak)
 	}
 
 	val compileCuda_sampling by tasks.creating(Exec::class) {
@@ -92,7 +103,7 @@ fun Project.nvcc(exec: Exec, kernelName: String, maxRegisters: Int? = null, prof
 		}
 	}
 
-	if (kernelName == "beak") {
+	if (kernelName == "beak" || kernelName == "beak32") {
 		args.addAll(listOf("-std=c++17", "-O3", "--fmad=false"))
 	}
 

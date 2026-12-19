@@ -19,6 +19,7 @@ final class BeakScorer implements AutoCloseable {
     private record Block(Job job, BigInteger index, long work) {}
     private record Done(BeakRuntime worker, List<Part> parts) {}
 
+    private final BeakPrecision precision;
     private final BeakModel model;
     private final BeakRuntime planner;
     private final List<BeakRuntime> workers = new ArrayList<>();
@@ -31,14 +32,21 @@ final class BeakScorer implements AutoCloseable {
 
     BeakScorer(BeakModel model, BeakJournal journal, List<Gpu> devices, long blockTerms,
                double seconds, double rate) {
+        this(model,journal,devices,blockTerms,seconds,rate,BeakPrecision.configured());
+    }
+
+    BeakScorer(BeakModel model, BeakJournal journal, List<Gpu> devices, long blockTerms,
+               double seconds, double rate, BeakPrecision precision) {
+        if (journal != null && journal.precision != precision) throw new IllegalArgumentException("Journal precision mismatch");
+        this.precision = precision;
         this.model = model;
         this.journal = journal;
         this.blockTerms = blockTerms;
         this.seconds = seconds;
         this.rate = rate;
-        planner = new BeakRuntime(model, null);
-        if (devices.isEmpty()) workers.add(new BeakRuntime(model, null));
-        else for (Gpu device : devices) workers.add(new BeakRuntime(model, device));
+        planner = new BeakRuntime(model, null, precision);
+        if (devices.isEmpty()) workers.add(new BeakRuntime(model, null, precision));
+        else for (Gpu device : devices) workers.add(new BeakRuntime(model, device, precision));
         pool = Executors.newFixedThreadPool(workers.size());
     }
 
@@ -58,7 +66,7 @@ final class BeakScorer implements AutoCloseable {
             Id id = id(s, key);
             if (jobs.containsKey(id)) continue;
             var layout = planner.new Task(new Request(s, key.values, ZERO, blockTerms)).layout;
-            Reduction sum = planOnly ? new Reduction() : journal.get(id);
+            Reduction sum = planOnly ? new Reduction(precision) : journal.get(id);
             BigInteger missing = layout.volume().subtract(sum.covered);
             if (missing.signum() < 0 || sum.next.compareTo(layout.blocks()) > 0
                     || (missing.signum() == 0) != sum.next.equals(layout.blocks()))

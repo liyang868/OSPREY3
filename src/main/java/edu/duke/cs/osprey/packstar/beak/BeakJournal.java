@@ -17,6 +17,8 @@ final class BeakJournal implements AutoCloseable {
     record Part(Id id, BigInteger index, long terms, double value) {}
 
     static final class Reduction {
+        private final BeakPrecision precision;
+        Reduction(BeakPrecision precision) { this.precision = precision; }
         BigInteger next = ZERO, covered = ZERO;
         final Map<BigInteger, Double> pending = new HashMap<>();
         double value = Double.NEGATIVE_INFINITY;
@@ -32,18 +34,24 @@ final class BeakJournal implements AutoCloseable {
             covered = covered.add(valueOf(part.terms));
             pending.put(part.index, part.value);
             while (pending.containsKey(next)) {
-                value = BeakRuntime.add(value, pending.remove(next));
+                value = precision.logAdd(value, pending.remove(next));
                 next = next.add(ONE);
             }
         }
     }
 
+    final BeakPrecision precision;
     private final RandomAccessFile file;
     private final FileLock lock;
     private final Map<Id, Reduction> sums = new HashMap<>();
     long restored, written;
 
     BeakJournal(Path path, byte[] signature) throws IOException {
+        this(path, signature, BeakPrecision.configured());
+    }
+
+    BeakJournal(Path path, byte[] signature, BeakPrecision precision) throws IOException {
+        this.precision = precision;
         file = new RandomAccessFile(path.toFile(), "rw");
         try {
             lock = file.getChannel().tryLock();
@@ -63,7 +71,7 @@ final class BeakJournal implements AutoCloseable {
         }
     }
 
-    Reduction get(Id id) { return sums.computeIfAbsent(id, unused -> new Reduction()); }
+    Reduction get(Id id) { return sums.computeIfAbsent(id, unused -> new Reduction(precision)); }
 
     private static int checksum(byte[] body) {
         CRC32C crc = new CRC32C();
@@ -88,7 +96,10 @@ final class BeakJournal implements AutoCloseable {
             for (int i = 0; i < key.length; i++) key[i] = in.readInt();
             Id id = new Id(state, new Key(key));
             BigInteger block = new BigInteger(in.readNBytes(in.readUnsignedShort()));
-            get(id).add(new Part(id, block, in.readLong(), in.readDouble()));
+            long terms = in.readLong();
+            double value = precision == BeakPrecision.FP32 ? in.readFloat() : in.readDouble();
+            if (in.available() != 0) throw new IOException("Incompatible BEAK* block encoding");
+            get(id).add(new Part(id, block, terms, value));
             restored++;
         }
     }
@@ -107,7 +118,8 @@ final class BeakJournal implements AutoCloseable {
             out.writeShort(index.length);
             out.write(index);
             out.writeLong(part.terms);
-            out.writeDouble(part.value);
+            if (precision == BeakPrecision.FP32) out.writeFloat((float)part.value);
+            else out.writeDouble(part.value);
             byte[] body = bytes.toByteArray();
             frames.writeInt(body.length);
             frames.writeInt(~body.length);
